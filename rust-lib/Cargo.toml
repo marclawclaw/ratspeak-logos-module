@@ -1,0 +1,22 @@
+[package]
+name = "ratspeak_node_module"
+version = "0.1.0"
+# The scaffold the builder generates is Rust 2021.
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+exclude = ["core"]
+
+[lib]
+crate-type = ["staticlib"]
+
+# A panic must not cross into the host.
+[profile.release]
+panic = "abort"
+
+[dependencies]
+ratspeak-node = { path = "core" }
+# Staged by the builder; see its rust-module template.
+logos-rust-sdk = { path = "../logos-rust-sdk-src" }
+serde_json = "1"

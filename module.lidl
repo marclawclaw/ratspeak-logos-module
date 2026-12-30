@@ -1,0 +1,25 @@
+module ratspeak_node_module {
+  version "0.1.0"
+  description "Runs a Ratspeak node for the modules that need one"
+  depends []
+
+  ; Every answer is JSON: {"ok": value} or {"error": {"code": "not_allowed", "message": text}}.
+
+  ; Has the node run for the calling module, until that module calls `stop` or this one is unloaded.
+  ; Answers {"ok": null} at once: `status` says how it goes. While the node can't start, this tries again now.
+  method start() -> tstr
+
+  ; The calling module no longer needs the node. It stops once no module does.
+  method stop() -> tstr
+
+  ; {"state": "stopped" | "starting" | "running" | "stopping",
+  ;  "socket": the path of the Unix socket where it takes calls, in Ratspeak's host protocol, or null unless it is running,
+  ;  "version": the Ratspeak Core release,
+  ;  "users": the modules it runs for,
+  ;  "problem": why it last ended by itself, until it runs again, or null}
+  ; All modules share one profile: the identity, messages, contacts and connections of the node are the same for each.
+  method status() -> tstr
+
+  ; `status` has something new.
+  event status_changed()
+}

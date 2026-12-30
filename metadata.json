@@ -1,0 +1,19 @@
+{
+  "name": "ratspeak_node_module",
+  "display_name": "Ratspeak Node",
+  "version": "0.1.0",
+  "type": "core",
+  "interface": "cdylib",
+  "concurrency": "multi",
+  "category": "network",
+  "description": "Runs a Ratspeak node for the modules that need one, so that nobody has to install Ratspeak themselves",
+  "main": "ratspeak_node_module_plugin",
+  "dependencies": [],
+  "codegen": { "rust": { "crate": "rust-lib" }, "lidl": "module.lidl" },
+  "nix": {
+    "packages": { "build": [], "runtime": [] },
+    "external_libraries": [],
+    "cmake": { "find_packages": [], "extra_sources": [], "extra_include_dirs": [], "extra_link_libraries": [] },
+    "rust": { "toolchain": "1.96.0", "packages": { "build": [], "runtime": [] } }
+  }
+}
