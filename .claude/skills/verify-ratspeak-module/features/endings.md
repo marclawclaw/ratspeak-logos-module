@@ -17,4 +17,5 @@ After `messages`, in the same run:
 
 - Who asked for the node is forgotten when the module ends. The modules that need it have to call `start()` again.
 - After several crashes, the wait before the next try grows, up to a minute.
+- A `sleep 10` in a snapshot is what is left of run.sh, and ends by itself.
 - Not driven: a computer that loses power, and a full disk.

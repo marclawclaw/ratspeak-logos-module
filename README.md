@@ -33,15 +33,15 @@ Name `ratspeak_node_module` in your module's `dependencies`, then:
   protects little.
 - **Any program of the same user can use it,** as with every Ratspeak node: the socket asks for no password.
 - **It connects to nobody by itself.** The servers that a module adds see this computer's IP address.
-- **Left out:** voice calls, whose licence doesn't allow them here, and radios on USB or Bluetooth, hardware keys and web access,
-  which need libraries that a program for any Linux can't bring along.
+- **Left out:** voice calls, whose licence doesn't allow them here, and LoRa radios, Bluetooth, hardware keys and web access, to keep
+  this a program that runs on any Linux.
 - **It doesn't update itself.** A new release of Ratspeak Core needs one of this module: [ratspeak.nix](ratspeak.nix) says how.
 - Linux on x86-64 only.
 
 ## Building and testing
 
 - `nix build .#lgx` for a Basecamp built with Nix, `nix build .#lgx-portable` for a released one. The first time, this compiles
-  Ratspeak Core, which takes ten minutes or more.
+  Ratspeak Core, which takes about ten minutes.
 - `nix build .#ratspeak`: only `ratspeakd` and `ratspeakctl`.
 - `cargo test` in `rust-lib/core`: with scripts in Ratspeak's place.
 - `RATSPEAK=$(nix build --no-link --print-out-paths .#ratspeak)/bin tests/live.sh`: real nodes.
