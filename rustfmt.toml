@@ -1,0 +1,3 @@
+# Wide, as the code was written before it was formatted.
+max_width = 140
+use_small_heuristics = "Max"
