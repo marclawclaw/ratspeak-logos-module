@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""Drives the packaged ratspeak_node_module in a real Logos daemon, as another module would.
+
+  rig build                     build the package, the calling module, logosctl and Ratspeak's programs
+  rig start                     a Logos daemon with the module, and another person's node, Pia's, on a network of their own
+  rig doctor                    is this run worth driving? Changes nothing.
+  rig follow FEATURE            run the commands of features/FEATURE.md, until one fails
+  rig stop                      end the run; the evidence stays
+
+  rig ask start|stop|status     what the calling module gets from ratspeak_node_module
+  rig wait FIELD=VALUE... [S]   until the status has these, for at most S seconds (60). FIELD~TEXT: contains it.
+  rig heard                     has the calling module got status_changed?
+  rig refused                   may something that is no module start the node? Fails if so.
+  rig version                   does the node itself say the version that the status gives?
+  rig local                     is the node closed to other computers and other users?
+  rig person NAME               give the module's node an identity with this name, and a connection to Pia's
+  rig same                      does the module's node still have that identity?
+  rig say WHO TEXT              write to the other one, through a node
+  rig got WHO TEXT              until that one has the text from the other, once (40 seconds)
+                                WHO: module (the module's node) or pia (the other one)
+  rig pia stop|start            Pia's node
+  rig kill node|module|daemon   kill -9: the node, the process with the module, or the Logos daemon
+  rig renewed                   until the killed node runs again, as another process (60 seconds)
+  rig logos unload|load|start   the module in Logos, or the daemon after it was killed
+  rig gone                      until no process of the module's node is left and its socket is closed (15 seconds)
+  rig snap NAME                 keep the status, the processes and the open ports as NAME.txt
+
+RUN=name keeps runs apart. Linux only. Needs nix with flakes and util-linux."""
+import hashlib, json, os, re, shlex, shutil, signal, socket, stat, subprocess, sys, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+OUT = ROOT / "target/verify-ratspeak-module"
+BUILDS = OUT / "builds"
+NAME = os.environ.get("RUN", "main")
+RUN = Path("/tmp") / f"verify-ratspeak-module-{os.getuid()}-{NAME}"
+VERSION = re.search(r'version = "(.*?)"', (ROOT / "ratspeak.nix").read_text())[1]
+LOGOSCTL = "git+https://github.com/logos-co/logos-logoscore-cli?ref=refs/tags/0.4.0&shallow=1#ctl"
+# What the packages are made of.
+SOURCES = ["CMakeLists.txt", "metadata.json", "module.lidl", "rust-lib", "flake.nix", "flake.lock", "ratspeak.nix", "tests/caller"]
+PORT = 45000
+
+
+class Failed(Exception):
+    pass
+
+
+def check(ok, why):
+    if not ok:
+        raise Failed(why)
+
+
+def sources():
+    """A sum of the sources as they are now."""
+    files = subprocess.run(["git", "ls-files", "-z", *SOURCES], cwd=ROOT, check=True, capture_output=True).stdout
+    total = hashlib.sha256()
+    for name in sorted(filter(None, files.split(b"\0"))):
+        path = ROOT / os.fsdecode(name)
+        total.update(name + b"\0" + (path.read_bytes() if path.is_file() else b"") + b"\0")
+    return total.hexdigest()
+
+
+# --- The build ---
+
+
+def build():
+    new = subprocess.run(["git", "ls-files", "-o", "--exclude-standard", *SOURCES], cwd=ROOT, capture_output=True, text=True).stdout
+    check(not new, f"Nix doesn't see files that git doesn't know. `git add` them first:\n{new}")
+    BUILDS.mkdir(parents=True, exist_ok=True)
+    before = sources()
+    for name, what in {"module": ".#lgx", "caller": ".#test-caller-lgx", "ratspeak": ".#ratspeak", "logosctl": LOGOSCTL}.items():
+        print(f"building {name}", flush=True)
+        subprocess.run(["nix", "--extra-experimental-features", "nix-command flakes", "build", "-o", BUILDS / name, what], cwd=ROOT, check=True)
+    (BUILDS / "sources").write_text(before)
+    print("built")
+
+
+# --- The run: its state, its processes, its network ---
+
+
+def state(**changes):
+    file = RUN / "run.json"
+    check(file.exists(), f"no run {NAME!r}: rig start")
+    now = json.loads(file.read_text())
+    if changes:
+        now.update(changes)
+        file.write_text(json.dumps(now))
+    return now
+
+
+def evidence():
+    return Path(state()["evidence"])
+
+
+def mine():
+    """The run's processes, by pid: all that are in its network."""
+    found = {}
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if os.readlink(proc / "ns/net") == state()["network"]:
+                args = (proc / "cmdline").read_bytes().decode(errors="replace").split("\0")[:-1]
+                parent = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[1])
+                if args:
+                    found[int(proc.name)] = (parent, args)
+        except OSError:
+            pass  # It ended, or is somebody else's.
+    return found
+
+
+def inside(command, **options):
+    """Runs a command in the run's network, which has nothing but loopback."""
+    enter = ["nsenter", "-t", str(state()["holder"]), "-U", "-n", "--preserve-credentials", "--"]
+    home = {**os.environ, "HOME": str(RUN / "home"), "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent"}
+    return subprocess.run([*enter, *map(str, command)], env=home, text=True, **options)
+
+
+def ctl(*args, ok=True):
+    done = inside([BUILDS / "logosctl/bin/logosctl", "--json", "--config-dir", RUN / "logos", *args], capture_output=True, timeout=120)
+    check(not ok or done.returncode == 0, f"logosctl {' '.join(map(str, args))}: {(done.stdout + done.stderr).strip()[-600:]}")
+    return done.stdout
+
+
+def ports():
+    """The run's open TCP ports, on whatever address."""
+    rows = Path(f"/proc/{state()['holder']}/net/tcp").read_text().splitlines()[1:]
+    return sorted({int(row.split()[1].split(":")[1], 16) for row in rows if row.split()[3] == "0A"})
+
+
+def until(seconds, look, why):
+    end = time.monotonic() + seconds
+    while True:
+        found = look()
+        if found:
+            return found
+        check(time.monotonic() < end, why() if callable(why) else why)
+        time.sleep(0.25)
+
+
+# --- The module, as the calling module sees it ---
+
+
+def ask(method):
+    reply = json.loads(ctl("call", "ratspeak_node_test_caller", "node", method))["result"]
+    try:
+        reply = json.loads(reply)
+    except ValueError:
+        raise Failed(f"{method}: {reply}")
+    check("ok" in reply, f"{method}: {reply}")
+    return reply["ok"]
+
+
+def status():
+    now = ask("status")
+    if now["socket"]:
+        state(socket=now["socket"])
+    return now
+
+
+def wait(*conditions):
+    seconds = int(conditions[-1]) if conditions[-1].isdigit() else 60
+    conditions = [c for c in conditions if not c.isdigit()]
+    last = {}
+
+    def met():
+        nonlocal last
+        last = status()
+        for condition in conditions:
+            field, how, value = re.fullmatch(r"(\w+)([=~])(.*)", condition).groups()
+            now = last[field]
+            text = "none" if now in (None, []) else ",".join(now) if isinstance(now, list) else str(now)
+            if (value != text) if how == "=" else (value not in text):
+                return False
+        return True
+
+    until(seconds, met, lambda: f"not {' '.join(conditions)} after {seconds} seconds: {json.dumps(last)}")
+    print(json.dumps(last))
+
+
+def data():
+    """Where Logos has the module keep its files."""
+    found = list((RUN / "logos/data/ratspeak_node_module").glob("*"))
+    check(len(found) == 1, f"the module's directory: {found}")
+    return found[0]
+
+
+def nodes():
+    """The processes of the module's node, first the wrapper."""
+    profile = str(data() / "profile")
+    return {pid: args for pid, (_, args) in sorted(mine().items()) if profile in args}
+
+
+def program():
+    found = [pid for pid, args in nodes().items() if args[0].endswith("/ratspeakd")]
+    check(found, "the module's node doesn't run")
+    return found[0]
+
+
+# --- The two nodes ---
+
+
+def node(who, command, arguments=None):
+    """Asks a node with Ratspeak's own command line, which finds the socket of a profile by itself."""
+    check(who in ("module", "pia"), "module or pia")
+    profile = data() / "profile" if who == "module" else RUN / "pia"
+    done = inside([BUILDS / "ratspeak/bin/ratspeakctl", "--data-dir", profile, command, json.dumps(arguments or {})], capture_output=True, timeout=60)
+    check(done.returncode == 0, f"{who}, {command}: {done.stderr.strip()[-600:]}")
+    return json.loads(done.stdout)
+
+
+def attempt(who, command, arguments=None):
+    """The answer in a list, or nothing while it can't say."""
+    try:
+        return [node(who, command, arguments)]
+    except Failed:
+        return []
+
+
+def identity(who, name):
+    made = node(who, "api_setup_create", {"displayName": name})
+    node(who, "api_setup_restart")
+    until(20, lambda: any(i["exists"] for i in attempt(who, "api_identity")), f"{who} has no identity")
+    return made["lxmf_hash"]
+
+
+def pia(what):
+    place = RUN / "pia"
+    if what == "stop":
+        pids = [pid for pid, (_, args) in mine().items() if str(place) in args]
+        check(pids, "Pia's node doesn't run")
+        for pid in pids:
+            os.kill(pid, signal.SIGTERM)
+        until(15, lambda: not any(pid in mine() for pid in pids), "Pia's node didn't end")
+        return
+    check(what == "start", "pia stop|start")
+    place.mkdir(exist_ok=True)
+    inside(["setsid", "-f", "env", "RATSPEAK_DIAGNOSTICS=1", "RUST_LOG=warn", "sh", "-c", 'exec "$@" </dev/null >>"$0" 2>&1', RUN / "pia.log",
+            BUILDS / "ratspeak/bin/ratspeakd", "--data-dir", place], check=True)
+    until(30, lambda: attempt("pia", "host_info"), "Pia's node doesn't answer")
+    if "pia" not in state():
+        state(pia=identity("pia", "Pia"))
+        node("pia", "add_tcp_server", {"args": {"name": "server", "listen_ip": "127.0.0.1", "listen_port": PORT}})
+        until(20, lambda: PORT in ports(), "Pia's node takes no connections")
+
+
+def person(name):
+    state(module=identity("module", name))
+    node("module", "add_tcp_connection", {"args": {"name": "pia", "host": "127.0.0.1", "port": PORT}})
+    until(40, lambda: any(s["connected"] for s in attempt("module", "api_network_status")), "not connected to Pia's node")
+    print(f"{name} is {state()['module']}, connected to Pia, {state()['pia']}")
+
+
+def same():
+    until(20, lambda: any(i["exists"] for i in attempt("module", "api_identity")), "no identity")
+    now = node("module", "api_identity")
+    check(now["lxmf_destination"] == state()["module"], f"was {state()['module']}: {now}")
+    print(f"{now['display_name']} is still {now['lxmf_destination']}")
+
+
+def say(who, text):
+    to = state()["pia" if who == "module" else "module"]
+    print(json.dumps(node(who, "send_lxmf_message", {"args": {"dest_hash": to, "content": text}})))
+
+
+def got(who, text):
+    other, found = state()["pia" if who == "module" else "module"], []
+
+    def there():
+        nonlocal found
+        for messages in attempt(who, "api_conversation", {"destHash": other}):
+            found = [m for m in messages if m["direction"] == "inbound" and m["content"] == text]
+        return found
+
+    until(40, there, f"{who} didn't get {text!r}")
+    check(len(found) == 1, f"{who} got it {len(found)} times")
+    print(f"{who} has {text!r} from {found[0]['source']}")
+
+
+# --- Starting, ending, breaking ---
+
+
+def daemon():
+    ctl("daemon", "start", "--detach")
+
+
+def load():
+    ctl("module", "load", "ratspeak_node_test_caller")
+    until(20, lambda: json.loads(ctl("call", "ratspeak_node_test_caller", "node", "status"))["result"].startswith("{"), "the module doesn't answer")
+
+
+def start():
+    check(sys.platform == "linux", "it needs Linux")
+    check((BUILDS / "sources").exists(), "rig build first")
+    check((BUILDS / "sources").read_text() == sources(), "the sources changed since the build: rig build")
+    check(not RUN.exists(), f"{RUN} is there: a run that nobody stopped. rig doctor, then rig stop")
+    proof = OUT / "evidence" / f"{time.strftime('%Y%m%d-%H%M%S')}-{NAME}"
+    proof.mkdir(parents=True)
+    (RUN / "home").mkdir(parents=True)
+    holder = subprocess.Popen([ROOT / "tests/offline.sh", "sleep", "infinity"], start_new_session=True,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=(RUN / "holder.log").open("w"))
+    (RUN / "run.json").write_text(json.dumps({"evidence": str(proof), "holder": holder.pid}))
+    until(5, lambda: holder.poll() is not None or Path(f"/proc/{holder.pid}/comm").read_text() == "sleep\n", "no network of its own")
+    check(holder.poll() is None, f"no network of its own: {(RUN / 'holder.log').read_text()}")
+    network_id = os.readlink(f"/proc/{holder.pid}/ns/net")
+    check(network_id != os.readlink("/proc/self/ns/net"), "no network of its own")
+    state(network=network_id)
+    commit = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    note(f"commit {commit}, sources {sources()[:12]}, Ratspeak {VERSION}")
+    daemon()
+    for name in ("module", "caller"):
+        ctl("install", next((BUILDS / name).glob("*.lgx")), "-y")
+    pia("start")
+    load()
+    print(f"ready: {json.dumps(status())}\nevidence: {proof}")
+
+
+def doctor():
+    bad = []
+
+    def look(what, ok):
+        print(f"{'ok ' if ok else 'BAD'} {what}")
+        if not ok:
+            bad.append(what)
+
+    now = state()
+    look("built from the sources as they are", (BUILDS / "sources").read_text() == sources())
+    routes = Path(f"/proc/{now['holder']}/net/route")
+    look("its network leads nowhere", routes.exists() and len(routes.read_text().splitlines()) <= 1)
+    look("the Logos daemon answers", bool(ctl("daemon", "status", ok=False)) and "ratspeak_node_module" in ctl("module", "ls", ok=False))
+    look(f"Pia's node is Ratspeak {VERSION}", any(i["core_version"] == VERSION for i in attempt("pia", "host_info")))
+    try:
+        says = status()
+        look(f"the module answers: {json.dumps(says)}", says["version"] == VERSION)
+        look("its node runs if it says so", bool(nodes()) or says["state"] in ("stopped", "starting"))
+        look("its socket is there if it runs", (says["state"] == "running") == bool(says["socket"] and Path(says["socket"]).is_socket()))
+    except Failed as e:
+        look(f"the module answers: {e}", False)
+    check(not bad, f"{len(bad)} wrong")
+
+
+def stop():
+    left = {}
+    if (RUN / "run.json").exists() and "network" in state():
+        ctl("daemon", "stop", ok=False)
+        holder = state()["holder"]
+        try:
+            pia("stop")
+        except Failed:
+            pass
+        end = time.monotonic() + 15
+        while (left := {pid: args for pid, (_, args) in mine().items() if pid != holder}) and time.monotonic() < end:
+            time.sleep(0.25)
+        for log in [*(RUN / "logos").rglob("output.log"), *(RUN / "logos").rglob("daemon.log")]:
+            shutil.copy(log, evidence() / ("node.log" if log.name == "output.log" else log.name))
+        if (RUN / "pia.log").exists():
+            shutil.copy(RUN / "pia.log", evidence() / "pia.log")
+        for pid in [*left, holder]:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        print(f"evidence: {evidence()}")
+    elif (RUN / "run.json").exists() and "holder" in state():
+        try:  # `start` failed before it knew its network.
+            os.killpg(state()["holder"], signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    note("stopped" + (f", had to kill {left}" if left else ", nothing left running"))
+    shutil.rmtree(RUN, ignore_errors=True)
+    check(not left, f"these didn't end by themselves within 15 seconds, and were killed: {left}")
+
+
+def kill(what):
+    wrapper = next(iter(nodes()), None)
+    check(wrapper, "the module's node doesn't run, so there is nothing to see")
+    host = mine()[wrapper][0]
+    pid = {"node": program, "module": lambda: host, "daemon": lambda: mine()[host][0]}[what]()
+    status()
+    state(killed=program())
+    print(f"kill -9 {pid}: {' '.join(mine()[pid][1])[:200]}")
+    os.kill(pid, signal.SIGKILL)
+
+
+def renewed():
+    old = state()["killed"]
+    until(60, lambda: old not in mine() and nodes() and status()["state"] == "running", lambda: f"was {old}: {status()}, {nodes()}")
+    check(program() != old, "it is the old one")
+    print(f"{old} is gone, {program()} runs: {json.dumps(status())}")
+
+
+def logos(what):
+    if what == "unload":
+        ctl("module", "unload", "ratspeak_node_test_caller")
+        ctl("module", "unload", "ratspeak_node_module", ok=False)
+        loaded = [m for m in json.loads(ctl("module", "ls", "--loaded")) if "ratspeak" in str(m)]
+        check(not loaded, f"still loaded: {loaded}")
+    elif what == "load":
+        load()
+    else:
+        check(what == "start", "logos unload|load|start")
+        daemon()
+
+
+def gone():
+    path = state()["socket"]
+    until(15, lambda: not nodes() and not answers(path), lambda: f"socket {path} answers: {answers(path)}, processes: {nodes()}")
+    print(f"no process, and nobody answers at {path}")
+
+
+def answers(path):
+    with socket.socket(socket.AF_UNIX) as s:
+        return s.connect_ex(path) == 0
+
+
+def heard():
+    until(10, lambda: json.loads(ctl("call", "ratspeak_node_test_caller", "heard"))["result"] == "yes", "no status_changed")
+    print("status_changed came")
+
+
+def refused():
+    reply = json.loads(ctl("call", "ratspeak_node_module", "start"))["result"]
+    check(json.loads(reply).get("error", {}).get("code") == "not_allowed", f"logosctl got: {reply}")
+    print(reply)
+
+
+def version():
+    says = node("module", "host_info")["core_version"]
+    check(says == status()["version"] == VERSION, f"the node says {says}, the module {status()['version']}, ratspeak.nix {VERSION}")
+    print(f"Ratspeak Core {says}")
+
+
+def local():
+    path = Path(status()["socket"])
+    mode = stat.S_IMODE(path.stat().st_mode)
+    check(mode == 0o600, f"{path} has mode {mode:o}")
+    check(ports() == [PORT], f"open TCP ports: {ports()}, of which only {PORT} is Pia's")
+    print(f"{path} is this user's only, and the module's node has no open TCP port")
+
+
+def snap(name):
+    lines = [time.strftime("%F %T")]
+    try:
+        lines += ["", "status", json.dumps(status(), indent=2)]
+    except Failed as e:
+        lines += ["", f"status: {e}"]
+    lines += ["", "processes in the run's network (pid, parent, command)"]
+    lines += [f"{pid:>8} {parent:>8} {' '.join('(run.sh)' if chr(10) in a else a for a in args)[:400]}" for pid, (parent, args) in sorted(mine().items())]
+    lines += ["", "open TCP ports", *map(str, ports())]
+    file = evidence() / f"{name}.txt"
+    file.write_text("\n".join(lines) + "\n")
+    print(file)
+
+
+def follow(feature):
+    recipe = (HERE / "features" / f"{feature}.md").read_text().split("\n## Gotchas")[0]
+    steps = [shlex.split(step)[1:] for step in re.findall(r"`(rig [^`]+)`", recipe)]
+    check(steps, "no steps")
+    began = time.monotonic()
+    for step in steps:
+        run_step(step)
+    note(f"FOLLOWED {feature}: {len(steps)} steps in {time.monotonic() - began:.0f} seconds")
+
+
+# --- The command line ---
+
+COMMANDS = {f.__name__: f for f in (build, start, doctor, follow, stop, wait, heard, refused, version, local, person, same, say, got, pia, kill, renewed, logos, gone, snap)}
+COMMANDS["ask"] = lambda method: print(json.dumps(ask(method)))
+
+
+def note(line):
+    if (RUN / "run.json").exists():
+        with (evidence() / "steps.log").open("a") as log:
+            log.write(f"{time.strftime('%T')} {line}\n")
+
+
+def run_step(step):
+    """One command, with its output and result in steps.log."""
+    print(f"$ rig {shlex.join(step)}", flush=True)
+    note(f"$ rig {shlex.join(step)}")
+    sys.stdout.flush()
+    keep, sys.stdout = sys.stdout, Tee(sys.stdout)
+    try:
+        COMMANDS[step[0]](*step[1:])
+        note("  ok")
+    except Exception as e:
+        note(f"  FAILED {e if isinstance(e, Failed) else repr(e)}")
+        raise
+    finally:
+        sys.stdout = keep
+
+
+class Tee:
+    def __init__(self, out):
+        self.out = out
+
+    def write(self, text):
+        self.out.write(text)
+        for line in text.splitlines():
+            if line:
+                note(f"  {line}")
+
+    def flush(self):
+        self.out.flush()
+
+
+if __name__ == "__main__":
+    arguments = sys.argv[1:]
+    if not arguments or arguments[0] not in COMMANDS:
+        sys.exit(__doc__)
+    try:
+        if arguments[0] in ("build", "start", "follow", "stop"):
+            COMMANDS[arguments[0]](*arguments[1:])
+        else:
+            run_step(arguments)
+    except (Failed, subprocess.SubprocessError, TypeError) as e:
+        note(f"FAILED {' '.join(arguments)}: {e}")
+        sys.exit(f"FAILED: {e}")
