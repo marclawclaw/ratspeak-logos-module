@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    # Without Ratspeak in a cache, most of this is compiling it.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          # The Logos cache, which anybody may read.
+          extra_nix_config: |
+            extra-substituters = https://cache.nix.logos.co/public https://cache.nix.logos.co/ci
+            extra-trusted-public-keys = public:zaDAOkd+E3cQyFm9J7qejQYd9HoLJc1SJvnk68hNWeI= ci:X+0FRwBzGnCKlopUJn2PR6xfiP2hnFAW90ruKaLumng=
+            fallback = true
+      - run: rustup toolchain install 1.98.1 --profile minimal --component clippy,rustfmt && rustup default 1.98.1
+      # Ubuntu 24.04 keeps programs from making a network of their own, which the tests below do.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
+        working-directory: rust-lib/core
+      - name: With real nodes
+        run: RATSPEAK=$(nix build --no-link --print-out-paths .#ratspeak)/bin tests/live.sh
+      - name: In a Logos daemon
+        run: |
+          rig=.claude/skills/verify-ratspeak-module/rig
+          $rig build
+          $rig start
+          $rig doctor
+          for feature in start-and-stop messages endings; do $rig follow $feature; done
+          $rig stop
+      - run: nix build --no-link .#lgx-portable

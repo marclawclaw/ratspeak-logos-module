@@ -1,0 +1,18 @@
+{
+  "name": "ratspeak_node_test_caller",
+  "version": "0.0.1",
+  "type": "core",
+  "interface": "cdylib",
+  "concurrency": "multi",
+  "category": "test",
+  "description": "Test only: asks the Ratspeak node module as another module would, for logosctl",
+  "main": "ratspeak_node_test_caller_plugin",
+  "dependencies": ["ratspeak_node_module"],
+  "codegen": { "rust": { "crate": "rust-lib", "trait": "RatspeakNodeTestCallerModule" } },
+  "nix": {
+    "packages": { "build": [], "runtime": [] },
+    "external_libraries": [],
+    "cmake": { "find_packages": [], "extra_sources": [], "extra_include_dirs": [], "extra_link_libraries": [] },
+    "rust": { "toolchain": "1.96.0", "packages": { "build": [], "runtime": [] } }
+  }
+}
