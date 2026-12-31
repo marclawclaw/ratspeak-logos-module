@@ -1,6 +1,6 @@
 {
   "name": "ratspeak_node_module",
-  "display_name": "Ratspeak Node",
+  "display_name": "φ Ratspeak Node",
   "version": "0.1.0",
   "type": "core",
   "interface": "cdylib",
